@@ -251,8 +251,7 @@ app.post('/api/admin/upload-doc', upload.single('document'), async (req, res) =>
         // 1. Extract Text for RAG context
         if (req.file.mimetype === 'application/pdf') {
             const dataBuffer = fs.readFileSync(filePath);
-            const parser = new pdf.PDFParse({ data: dataBuffer, verbosity: 0 });
-            const pdfData = await parser.getText();
+            const pdfData = await pdf(dataBuffer);
             extractedText = pdfData.text;
         } else if (req.file.mimetype === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
             const docResult = await mammoth.extractRawText({ path: filePath });
