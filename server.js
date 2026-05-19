@@ -9,6 +9,8 @@ const Website = require('./models/Website');
 const Subscriber = require('./models/Subscriber');
 const ChatLog = require('./models/ChatLog');
 const Document = require('./models/Document');
+const Blog = require('./models/Blog');
+const Category = require('./models/Category');
 const nodemailer = require('nodemailer');
 const fs = require('fs');
 const path = require('path');
@@ -29,7 +31,9 @@ dotenv.config();
 const app = express();
 app.set('trust proxy', true); // Trust GCP Load Balancer
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '50mb' }));
+app.use(express.urlencoded({ limit: '50mb', extended: true }));
+app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
 // Log all incoming requests for debugging purposes
 app.use((req, res, next) => {
@@ -44,7 +48,7 @@ app.get('/api', (req, res) => {
 
 // MongoDB Connection with enhanced error handling for Cloud Run
 const MONGO_URI = process.env.MONGO_URI || 'mongodb://localhost:27017/uwo_database';
-console.log('🚀 Attempting to connect to MongoDB...');
+console.log('🚀 Attempting to connect to MongoDB URI:', MONGO_URI.replace(/:[^@]+@/, ":****@"));
 
 mongoose.connect(MONGO_URI)
     .then(() => {
@@ -935,6 +939,270 @@ ${contextText}
     } catch (err) {
         console.error("❌ Chat Error Details:", err);
         res.status(500).json({ error: err.message || "I'm having trouble connecting to AI right now." });
+    }
+});
+
+// ==========================================
+// 🏷️ UWO™ CATEGORY ENDPOINTS
+// ==========================================
+
+// Seed default categories on startup
+const DEFAULT_CATEGORIES = ['AI & Automation', 'Tech Insights', 'Digital Commerce', 'Research'];
+(async () => {
+    try {
+        for (const name of DEFAULT_CATEGORIES) {
+            const slug = name.toLowerCase().replace(/[^a-z0-9\s-]/g, '').replace(/\s+/g, '-').replace(/-+/g, '-');
+            await Category.findOneAndUpdate(
+                { slug },
+                { name, slug },
+                { upsert: true, new: true }
+            );
+        }
+        console.log('✅ Default categories seeded.');
+    } catch (e) {
+        console.warn('⚠️ Category seed skipped:', e.message);
+    }
+})();
+
+// GET /api/categories — Public: fetch all categories sorted by usage
+app.get('/api/categories', async (req, res) => {
+    try {
+        const categories = await Category.find({}).sort({ usageCount: -1, name: 1 });
+        res.json(categories);
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to fetch categories', details: err.message });
+    }
+});
+
+// POST /api/categories/create — Admin: create new category
+app.post('/api/categories/create', async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader) return res.status(401).json({ error: 'Unauthorized' });
+    try {
+        jwt.verify(authHeader, JWT_SECRET);
+    } catch {
+        return res.status(401).json({ error: 'Invalid token' });
+    }
+    try {
+        const { name } = req.body;
+        if (!name || !name.trim()) return res.status(400).json({ error: 'Category name is required' });
+        const trimmed = name.trim();
+        const slug = trimmed.toLowerCase().replace(/[^a-z0-9\s-]/g, '').replace(/\s+/g, '-').replace(/-+/g, '-');
+        // Case-insensitive duplicate check
+        const existing = await Category.findOne({ slug });
+        if (existing) return res.json(existing); // return existing silently
+        const category = await Category.create({ name: trimmed, slug });
+        res.status(201).json(category);
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to create category', details: err.message });
+    }
+});
+
+// DELETE /api/categories/:idOrSlug — Admin: delete a category
+app.delete('/api/categories/:idOrSlug', async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader) return res.status(401).json({ error: 'Unauthorized' });
+    try {
+        jwt.verify(authHeader, JWT_SECRET);
+    } catch {
+        return res.status(401).json({ error: 'Invalid token' });
+    }
+    try {
+        const { idOrSlug } = req.params;
+        let deleted;
+        // Try by MongoDB _id first, then by slug
+        if (idOrSlug.match(/^[a-f\d]{24}$/i)) {
+            deleted = await Category.findByIdAndDelete(idOrSlug);
+        } else {
+            deleted = await Category.findOneAndDelete({ slug: idOrSlug });
+        }
+        if (!deleted) return res.status(404).json({ error: 'Category not found' });
+        res.json({ message: 'Category deleted', deleted });
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to delete category', details: err.message });
+    }
+});
+
+// ==========================================
+// 📚 UWO™ BLOG REST ENDPOINTS
+// ==========================================
+
+// 1. Get All Published Blogs (Public)
+app.get('/api/blogs', async (req, res) => {
+    try {
+        const { category, search, tag } = req.query;
+        let query = { status: 'published' };
+
+        if (category && category !== 'All') {
+            query.category = { $regex: new RegExp('^' + category + '$', 'i') };
+        }
+        if (tag) {
+            query.tags = { $in: [tag] };
+        }
+        if (search) {
+            query.$or = [
+                { title: { $regex: search, $options: 'i' } },
+                { content: { $regex: search, $options: 'i' } },
+                { seoDescription: { $regex: search, $options: 'i' } }
+            ];
+        }
+
+        console.log("🔍 [Diagnostic] GET /api/blogs called!");
+        console.log("🔍 [Diagnostic] Query:", query);
+        console.log("🔍 [Diagnostic] Collection Name:", Blog.collection.name);
+        const totalCount = await Blog.countDocuments({});
+        console.log("🔍 [Diagnostic] Total blogs in database (unfiltered):", totalCount);
+
+        const blogs = await Blog.find(query).sort({ createdAt: -1 });
+        console.log("🔍 [Diagnostic] Found published blogs:", blogs.length);
+        res.json(blogs);
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to fetch blogs', details: err.message });
+    }
+});
+
+// 2. Get Single Blog by Slug (Public) - Increments views
+app.post('/api/blogs/views/:slug', async (req, res) => {
+    try {
+        const blog = await Blog.findOneAndUpdate(
+            { slug: req.params.slug, status: 'published' },
+            { $inc: { views: 1 } },
+            { new: true }
+        );
+        if (!blog) return res.status(404).json({ message: 'Blog not found' });
+        res.json(blog);
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to fetch blog details', details: err.message });
+    }
+});
+
+app.get('/api/blogs/:slug', async (req, res) => {
+    try {
+        const blog = await Blog.findOne({ slug: req.params.slug });
+        if (!blog) return res.status(404).json({ message: 'Blog not found' });
+        res.json(blog);
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to fetch blog', details: err.message });
+    }
+});
+
+// 3. Like Blog (Public)
+app.post('/api/blogs/:slug/like', async (req, res) => {
+    try {
+        const blog = await Blog.findOneAndUpdate(
+            { slug: req.params.slug },
+            { $inc: { likes: 1 } },
+            { new: true }
+        );
+        if (!blog) return res.status(404).json({ message: 'Blog not found' });
+        res.json(blog);
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to like blog', details: err.message });
+    }
+});
+
+// 4. Admin - Get All Blogs (Draft + Published)
+app.get('/api/admin/blogs', auth, async (req, res) => {
+    try {
+        const blogs = await Blog.find().sort({ createdAt: -1 });
+        res.json(blogs);
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to fetch admin blogs', details: err.message });
+    }
+});
+
+// 5. Admin - Create Blog
+app.post('/api/blogs', auth, async (req, res) => {
+    try {
+        const { title, content, featuredImage, category, tags, seoTitle, seoDescription, status, readTime, author } = req.body;
+        
+        let slug = title.toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/(^-|-$)+/g, '');
+        
+        // Ensure slug is unique
+        let slugExists = await Blog.findOne({ slug });
+        let counter = 1;
+        while (slugExists) {
+            slug = `${slug}-${counter}`;
+            slugExists = await Blog.findOne({ slug });
+            counter++;
+        }
+
+        const newBlog = new Blog({
+            title,
+            slug,
+            content,
+            featuredImage: featuredImage || '',
+            category: category || 'AI & Automation',
+            tags: tags || [],
+            seoTitle: seoTitle || title,
+            seoDescription: seoDescription || '',
+            status: status || 'published',
+            readTime: readTime || 3,
+            author: author || 'UWO Team'
+        });
+
+        await newBlog.save();
+        res.status(201).json(newBlog);
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to create blog', details: err.message });
+    }
+});
+
+// 6. Admin - Update Blog
+app.put('/api/blogs/:id', auth, async (req, res) => {
+    try {
+        const { title, content, featuredImage, category, tags, seoTitle, seoDescription, status, readTime, author } = req.body;
+        
+        const blog = await Blog.findById(req.params.id);
+        if (!blog) return res.status(404).json({ message: 'Blog not found' });
+
+        blog.title = title || blog.title;
+        blog.content = content !== undefined ? content : blog.content;
+        blog.featuredImage = featuredImage !== undefined ? featuredImage : blog.featuredImage;
+        blog.category = category || blog.category;
+        blog.tags = tags || blog.tags;
+        blog.seoTitle = seoTitle || blog.seoTitle;
+        blog.seoDescription = seoDescription !== undefined ? seoDescription : blog.seoDescription;
+        blog.status = status || blog.status;
+        blog.readTime = readTime || blog.readTime;
+        blog.author = author || blog.author;
+
+        await blog.save();
+        res.json(blog);
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to update blog', details: err.message });
+    }
+});
+
+// 7. Admin - Delete Blog
+app.delete('/api/blogs/:id', auth, async (req, res) => {
+    try {
+        const blog = await Blog.findByIdAndDelete(req.params.id);
+        if (!blog) return res.status(404).json({ message: 'Blog not found' });
+        res.json({ message: 'Blog deleted successfully' });
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to delete blog', details: err.message });
+    }
+});
+
+// 8. Admin - Upload Media (image/video/mixed)
+app.post('/api/blogs/upload-media', auth, upload.single('media'), async (req, res) => {
+    try {
+        if (!req.file) return res.status(400).json({ message: 'No media file uploaded' });
+        
+        // Relative url path for local static serving
+        const fileUrl = `/uploads/${req.file.filename}`;
+        
+        res.json({ 
+            message: 'Media uploaded successfully',
+            url: fileUrl,
+            fileName: req.file.originalname,
+            fileType: req.file.mimetype
+        });
+    } catch (err) {
+        res.status(500).json({ error: 'Media upload failed', details: err.message });
     }
 });
 
